@@ -240,6 +240,22 @@ function toggleFavorite(favorites, unit) {
   return list
 }
 
+// A single concrete service name, safe to hand to systemctl: systemctl
+// start/stop/restart treat their arguments as glob patterns, so "*" or
+// "[a-z]*" would hit every unit, and "exit.target" would end the session.
+// Template instances (foo@bar.service) and systemd's \x2d escapes pass.
+function isServiceName(name) {
+  var s = typeof name === "string" ? name : ""
+  return s.length <= 256 && /^[A-Za-z0-9:_.@\\-]+\.service$/.test(s) && s.charAt(0) !== "-"
+}
+
+// Same members, any order.
+function sameSet(a, b) {
+  var x = (a || []).slice().sort()
+  var y = (b || []).slice().sort()
+  return sameList(x, y)
+}
+
 function sameList(a, b) {
   if ((a || []).length !== (b || []).length) return false
   for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false

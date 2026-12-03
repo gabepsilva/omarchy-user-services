@@ -294,3 +294,19 @@ test("commands run under an output cap inside the timeout", () => {
   assert.equal(M.overflowText("systemctl --user list-units"),
     "systemctl --user list-units printed over 1 MiB; not shown")
 })
+
+test("isServiceName accepts one concrete service and rejects globs and other units", () => {
+  for (const ok of ["kokoro.service", "app-bitwarden@autostart.service", "app-foo\\x2dbar@1.service", "a:b_c.d.service"])
+    assert.equal(M.isServiceName(ok), true, ok)
+  for (const bad of ["", "*", "*.service", "foo*.service", "[a-z]*.service", "fo?.service",
+    "exit.target", "-h.service", "--all.service", "a b.service", "foo.service ", "x/y.service",
+    "foo.service\nbar.service", null, undefined, 42, "a".repeat(300) + ".service"])
+    assert.equal(M.isServiceName(bad), false, String(bad))
+})
+
+test("sameSet ignores order", () => {
+  assert.equal(M.sameSet(["a", "b"], ["b", "a"]), true)
+  assert.equal(M.sameSet(["a", "b"], ["a"]), false)
+  assert.equal(M.sameSet(["a", "b"], ["a", "c"]), false)
+  assert.equal(M.sameSet([], []), true)
+})

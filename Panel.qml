@@ -33,6 +33,13 @@ Panel {
   property string query: ""
   property int cursorIndex: 0
   property bool cursorActive: false
+  // The unit under the cursor in All. The list re-sorts as units start,
+  // stop and fail, so the cursor follows this name rather than staying on
+  // a position that now holds a different service.
+  property string cursorUnit: ""
+  // A refresh asked for while the list command was still running; run it
+  // once that command finishes rather than dropping it.
+  property bool refreshPending: false
 
   // Empty until the user picks one, so a fresh popup lands on Favorites
   // when there are any and on All otherwise.
@@ -49,6 +56,8 @@ Panel {
   property string busyVerb: ""
   property string actionStatus: ""
   property bool actionFailed: false
+  // The unit actionStatus is about, so details only show their own result.
+  property string actionUnit: ""
 
   readonly property bool showInactive: setting("showInactive", true) === true
   readonly property bool hideAutostart: setting("hideAutostart", true) === true
@@ -71,7 +80,8 @@ Panel {
 
   // ---- Data
   function refresh() {
-    if (listProcess.running) return
+    if (listProcess.running) { root.refreshPending = true; return }
+    root.refreshPending = false
     listProcess.command = root.bounded(Model.TIMEOUT_SEC.read,
       ["systemctl", "--user", "list-units", "--type=service", "--all", "--output=json", "--no-pager"])
     listProcess.running = true
@@ -144,24 +154,29 @@ Panel {
     statsProcess.running = true
   }
 
+  // "ok", "busy" or "invalid": IPC callers get told when nothing ran.
   function runAction(verb, unit) {
-    if (!unit || unit === "") return
-    if (actionProcess.running) return
+    if (!Model.isServiceName(unit)) return "invalid"
+    if (actionProcess.running) return "busy"
     root.busyUnit = unit
     root.busyVerb = verb
+    root.actionUnit = unit
     root.actionStatus = ""
     root.actionFailed = false
     actionProcess.command = root.bounded(Model.TIMEOUT_SEC.action, ["systemctl", "--user", verb, "--", unit])
     actionProcess.running = true
+    return "ok"
   }
 
+  // The keyboard goes through the same checks as the switch and the
+  // restart button: nothing for a unit that is not installed.
   function toggleUnit(u) {
-    if (!u) return
+    if (!Model.isStartable(u)) return
     runAction(Model.isRunning(u) ? "stop" : "start", u.unit)
   }
 
   function restartUnit(u) {
-    if (!u) return
+    if (!Model.isStartable(u)) return
     runAction("restart", u.unit)
   }
 
@@ -174,6 +189,10 @@ Panel {
   // unit that is no longer open is dropped and the open one re-queried.
   property string enableState: ""
   property string enableError: ""
+  // Bumped by every enable/disable. An is-enabled answer counts only if it
+  // was asked after the last change and while no change was running, so a
+  // check started before a disable can't flip the switch back on.
+  property int enableSeq: 0
   // The switch works only once the open unit's state is known and no
   // enable/disable for another unit is still running.
   readonly property bool enableReady: detailsOpen && Model.canToggleEnable(enableState)
@@ -208,7 +227,7 @@ Panel {
   readonly property var activeSince: Model.unixTimestamp(stats.ActiveEnterTimestamp)
 
   function openDetails(unit) {
-    if (!unit) return
+    if (!Model.isServiceName(unit)) return false
     themeColors.reload()
     root.detailsUnit = unit
     root.enableState = ""
@@ -221,6 +240,7 @@ Panel {
     refreshStats()
     refreshEnableState()
     refreshLogs()
+    return true
   }
 
   function closeDetails() {
@@ -232,6 +252,8 @@ Panel {
   function refreshEnableState() {
     if (!detailsOpen || enableStateProcess.running) return
     enableStateProcess.unit = detailsUnit
+    enableStateProcess.seq = enableSeq
+    enableStateProcess.startedIdle = !enableProcess.running
     enableStateProcess.command = root.bounded(Model.TIMEOUT_SEC.read, ["systemctl", "--user", "is-enabled", "--", detailsUnit])
     enableStateProcess.running = true
   }
@@ -243,6 +265,7 @@ Panel {
     root.enableError = ""
     enableProcess.command = root.bounded(Model.TIMEOUT_SEC.action, ["systemctl", "--user", on ? "enable" : "disable", "--", detailsUnit])
     root.enableState = on ? "enabled" : "disabled"
+    root.enableSeq++
     enableProcess.unit = detailsUnit
     enableProcess.verb = on ? "enable" : "disable"
     enableProcess.running = true
@@ -282,8 +305,11 @@ Panel {
   }
 
   function toggleFavorite(u) {
-    if (!u) return
+    // Removing always works, so a bad name saved by an older version can
+    // still be unstarred; adding takes only a concrete service name.
+    if (!u || (!Model.isServiceName(u.unit) && !isFavorite(u.unit))) return false
     persistFavorites(Model.toggleFavorite(favorites, u.unit))
+    return true
   }
 
   function modelOrder() {
@@ -301,8 +327,12 @@ Panel {
     for (var i = 0; i < favorites.length; i++) favModel.append({ unit: favorites[i] })
   }
 
+  // A favorite added or removed while a drag was in progress (over IPC or
+  // a settings reload) wins over the dragged order: saving the stale list
+  // would silently undo it.
   function commitFavoriteOrder() {
     var order = modelOrder()
+    if (!Model.sameSet(order, favorites)) { syncFavModel(); return }
     if (!Model.sameList(order, favorites)) persistFavorites(order)
   }
 
@@ -331,8 +361,20 @@ Panel {
     return Model.favoriteUnit(unitsByName, favModel.get(index).unit)
   }
 
+  // Only the highlighted row: never a neighbour picked by clamping.
   function selectedUnit() {
-    return unitAt(Math.max(0, Math.min(cursorIndex, rowCount() - 1)))
+    return unitAt(cursorIndex)
+  }
+
+  // After the All list changes, put the cursor back on the same unit; if
+  // that unit is gone, drop the cursor rather than land on another one.
+  function followCursorUnit() {
+    if (tab !== "all" || !cursorActive || cursorUnit === "") { clampCursor(); return }
+    for (var i = 0; i < visibleUnits.length; i++) {
+      if (visibleUnits[i].unit === cursorUnit) { cursorIndex = i; return }
+    }
+    cursorActive = false
+    cursorIndex = 0
   }
 
   function rowItem(index) {
@@ -404,6 +446,7 @@ Panel {
 
   onOpenedChanged: {
     if (!opened) { detailsUnit = ""; return }
+    if (!actionProcess.running) { actionStatus = ""; actionFailed = false; actionUnit = "" }
     cursorActive = false
     cursorIndex = 0
     chosenTab = ""
@@ -412,10 +455,20 @@ Panel {
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
   onFavoritesChanged: syncFavModel()
-  onVisibleUnitsChanged: clampCursor()
-  onTabChanged: clampCursor()
+  onVisibleUnitsChanged: followCursorUnit()
+  onTabChanged: { clampCursor(); syncCursorUnit() }
+  onCursorIndexChanged: syncCursorUnit()
+  onCursorActiveChanged: syncCursorUnit()
 
-  ListModel { id: favModel }
+  function syncCursorUnit() {
+    var u = tab === "all" && cursorActive ? unitAt(cursorIndex) : null
+    cursorUnit = u ? u.unit : ""
+  }
+
+  ListModel {
+    id: favModel
+    onCountChanged: root.clampCursor()
+  }
 
   FileView {
     id: themeColors
@@ -444,6 +497,7 @@ Panel {
     id: listProcess
     running: false
     command: []
+    onRunningChanged: if (!running && root.refreshPending) Qt.callLater(root.refresh)
     stdout: StdioCollector { id: listStdout; waitForEnd: true }
     stderr: StdioCollector { id: listStderr; waitForEnd: true }
     onExited: function(exitCode, exitStatus) {
@@ -538,13 +592,18 @@ Panel {
   Process {
     id: enableStateProcess
     property string unit: ""
+    property int seq: 0
+    property bool startedIdle: true
     running: false
     command: []
     stdout: StdioCollector { id: enableStateStdout; waitForEnd: true }
     // is-enabled exits non-zero for "disabled"; the word on stdout is what counts.
     onExited: function(exitCode, exitStatus) {
-      if (unit !== root.detailsUnit) {
-        if (root.detailsOpen) Qt.callLater(root.refreshEnableState)
+      var current = unit === root.detailsUnit && seq === root.enableSeq
+        && startedIdle && !enableProcess.running
+      if (!current) {
+        // A running enable/disable re-asks when it finishes.
+        if (root.detailsOpen && !enableProcess.running) Qt.callLater(root.refreshEnableState)
         return
       }
       if (Model.timedOut(exitCode, exitStatus)) {
@@ -669,17 +728,23 @@ Panel {
 
   IpcHandler {
     target: root.ipcTarget
-    function details(unit: string): string { root.open(); root.openDetails(unit); return "ok" }
+    function details(unit: string): string {
+      if (!Model.isServiceName(unit)) return "invalid"
+      root.open(); root.openDetails(unit); return "ok"
+    }
     function open(): void { root.open() }
     function close(): void { root.close() }
     function show(): void { root.open() }
     function hide(): void { root.close() }
     function toggle(): void { root.toggle() }
     function refresh(): string { root.refresh(); return "ok" }
-    function start(unit: string): string { root.runAction("start", unit); return "ok" }
-    function stop(unit: string): string { root.runAction("stop", unit); return "ok" }
-    function restart(unit: string): string { root.runAction("restart", unit); return "ok" }
-    function favorite(unit: string): string { root.toggleFavorite({ unit: unit }); return root.isFavorite(unit) ? "added" : "removed" }
+    function start(unit: string): string { return root.runAction("start", unit) }
+    function stop(unit: string): string { return root.runAction("stop", unit) }
+    function restart(unit: string): string { return root.runAction("restart", unit) }
+    function favorite(unit: string): string {
+      if (!root.toggleFavorite({ unit: unit })) return "invalid"
+      return root.isFavorite(unit) ? "added" : "removed"
+    }
     function favorites(): string { return JSON.stringify(root.favorites) }
   }
 
@@ -1063,7 +1128,7 @@ Panel {
             visible: text !== ""
             text: root.busyUnit === root.detailsUnit && root.busyUnit !== ""
               ? Model.busyLabel(root.busyVerb)
-              : root.actionStatus
+              : (root.actionUnit === root.detailsUnit ? root.actionStatus : "")
             color: root.actionFailed && root.busyUnit === "" ? root.urgent : root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall
