@@ -306,7 +306,7 @@ Panel {
     root.chosenTab = name
     root.cursorIndex = 0
     if (panelFlick) panelFlick.contentY = 0
-    if (name !== "all" && searchField.activeFocus) keyCatcher.forceActiveFocus()
+    if (name !== "all" && root.searchHasFocus) keyCatcher.forceActiveFocus()
   }
 
   // ---- Cursor
@@ -370,10 +370,13 @@ Panel {
     })
   }
 
+  readonly property bool searchHasFocus: searchLoader.item ? searchLoader.item.activeFocus : false
+
   function focusSearch() {
     setTab("all")
-    searchField.forceActiveFocus()
-    searchField.selectAll()
+    if (!searchLoader.item) return
+    searchLoader.item.forceActiveFocus()
+    searchLoader.item.selectAll()
   }
 
   // On a horizontal bar the failed badge hangs past the icon's slot, so the
@@ -706,7 +709,7 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      blocked: searchField.activeFocus || root.detailsOpen
+      blocked: root.searchHasFocus || root.detailsOpen
       onMoveRequested: function(dx, dy) {
         if (dx !== 0) root.setTab(dx > 0 ? "all" : "favorites")
         else root.moveCursor(dy)
@@ -812,28 +815,37 @@ Panel {
             wrapMode: Text.WordWrap
           }
 
-          TextField {
-            id: searchField
-            visible: root.tab === "all"
+          // Only instantiated while it can actually be seen: a hidden editor
+          // kept alive behind the details popup or a closed panel can trigger
+          // clipboard reads on some Qt Wayland builds and stall the shell.
+          Loader {
+            id: searchLoader
+            active: root.opened && !root.detailsOpen && root.tab === "all"
+            visible: active
             width: parent.width
-            foreground: root.foreground
-            placeholderText: "Filter services  (/)"
-            text: root.query
-            onTextChanged: {
-              root.query = text
-              root.cursorIndex = 0
-            }
-            Keys.onPressed: function(event) {
-              if (event.key === Qt.Key_Escape) {
-                if (text !== "") text = ""
-                else root.close()
-                keyCatcher.forceActiveFocus()
-                event.accepted = true
-              } else if (event.key === Qt.Key_Down || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                keyCatcher.forceActiveFocus()
-                root.cursorActive = true
+            sourceComponent: TextField {
+              id: searchField
+              width: searchLoader.width
+              foreground: root.foreground
+              placeholderText: "Filter services  (/)"
+              text: root.query
+              onTextChanged: {
+                if (text === root.query) return
+                root.query = text
                 root.cursorIndex = 0
-                event.accepted = true
+              }
+              Keys.onPressed: function(event) {
+                if (event.key === Qt.Key_Escape) {
+                  if (text !== "") text = ""
+                  else root.close()
+                  keyCatcher.forceActiveFocus()
+                  event.accepted = true
+                } else if (event.key === Qt.Key_Down || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                  keyCatcher.forceActiveFocus()
+                  root.cursorActive = true
+                  root.cursorIndex = 0
+                  event.accepted = true
+                }
               }
             }
           }
