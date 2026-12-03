@@ -136,6 +136,7 @@ Panel {
 
   function refreshStats() {
     if (!detailsOpen || statsProcess.running) return
+    statsProcess.unit = detailsUnit
     statsProcess.command = root.bounded(Model.TIMEOUT_SEC.read,
       ["systemctl", "--user", "show", "--timestamp=unix", "--no-pager",
        "-p", "MainPID,ActiveEnterTimestamp,TasksCurrent,CPUUsageNSec,NRestarts",
@@ -168,8 +169,15 @@ Panel {
   property string detailsUnit: ""
   readonly property bool detailsOpen: detailsUnit !== ""
   readonly property var detailsData: detailsOpen ? Model.favoriteUnit(unitsByName, detailsUnit) : null
+  // enableState only ever holds an answer for detailsUnit: every details
+  // process remembers the unit it was started for, and a late answer for a
+  // unit that is no longer open is dropped and the open one re-queried.
   property string enableState: ""
   property string enableError: ""
+  // The switch works only once the open unit's state is known and no
+  // enable/disable for another unit is still running.
+  readonly property bool enableReady: detailsOpen && Model.canToggleEnable(enableState)
+    && !(enableProcess.running && enableProcess.unit !== detailsUnit)
   property string logsText: ""
 
   // Log colours follow the theme: its palette (for ANSI colours and the
@@ -223,23 +231,26 @@ Panel {
 
   function refreshEnableState() {
     if (!detailsOpen || enableStateProcess.running) return
+    enableStateProcess.unit = detailsUnit
     enableStateProcess.command = root.bounded(Model.TIMEOUT_SEC.read, ["systemctl", "--user", "is-enabled", "--", detailsUnit])
     enableStateProcess.running = true
   }
 
   function setEnabled(on) {
-    if (!detailsOpen || enableProcess.running || !Model.canToggleEnable(enableState)) return
+    if (!enableReady || enableProcess.running) return
     // Flip optimistically so the knob throws on the click; the exit
     // handler re-reads the real state either way.
     root.enableError = ""
     enableProcess.command = root.bounded(Model.TIMEOUT_SEC.action, ["systemctl", "--user", on ? "enable" : "disable", "--", detailsUnit])
     root.enableState = on ? "enabled" : "disabled"
+    enableProcess.unit = detailsUnit
     enableProcess.verb = on ? "enable" : "disable"
     enableProcess.running = true
   }
 
   function refreshLogs() {
     if (!detailsOpen || logsProcess.running) return
+    logsProcess.unit = detailsUnit
     // logs.sh caps the output in bytes (not just lines) before it reaches
     // the shell, and marks the cut; see the script.
     logsProcess.command = root.bounded(Model.TIMEOUT_SEC.read, ["sh", root.logsScript, detailsUnit, "300", String(root.logsMaxBytes)])
@@ -526,11 +537,16 @@ Panel {
 
   Process {
     id: enableStateProcess
+    property string unit: ""
     running: false
     command: []
     stdout: StdioCollector { id: enableStateStdout; waitForEnd: true }
     // is-enabled exits non-zero for "disabled"; the word on stdout is what counts.
     onExited: function(exitCode, exitStatus) {
+      if (unit !== root.detailsUnit) {
+        if (root.detailsOpen) Qt.callLater(root.refreshEnableState)
+        return
+      }
       if (Model.timedOut(exitCode, exitStatus)) {
         root.enableError = "systemctl --user is-enabled timed out after " + Model.TIMEOUT_SEC.read + "s"
         return
@@ -546,13 +562,19 @@ Panel {
   Process {
     id: enableProcess
     property string verb: ""
+    property string unit: ""
     running: false
     command: []
     stdout: StdioCollector { waitForEnd: true }
     stderr: StdioCollector { id: enableStderr; waitForEnd: true }
     onExited: function(exitCode, exitStatus) {
+      // A result for a unit that is no longer open has nowhere to show.
+      if (unit !== root.detailsUnit) {
+        if (root.detailsOpen) Qt.callLater(root.refreshEnableState)
+        return
+      }
       if (Model.timedOut(exitCode, exitStatus))
-        root.enableError = Model.actionTimeoutText(enableProcess.verb, root.detailsUnit)
+        root.enableError = Model.actionTimeoutText(enableProcess.verb, unit)
       else if (Model.overflowed(exitCode, exitStatus))
         root.enableError = Model.overflowText("systemctl --user " + enableProcess.verb)
       else if (exitCode !== 0 || exitStatus !== 0)
@@ -613,10 +635,15 @@ Panel {
 
   Process {
     id: statsProcess
+    property string unit: ""
     running: false
     command: []
     stdout: StdioCollector { id: statsStdout; waitForEnd: true }
     onExited: function(exitCode) {
+      if (unit !== root.detailsUnit) {
+        if (root.detailsOpen) Qt.callLater(root.refreshStats)
+        return
+      }
       var blocks = Model.parseShow(statsStdout.text)
       root.stats = exitCode === 0 && blocks.length > 0 ? blocks[0] : ({})
     }
@@ -624,10 +651,15 @@ Panel {
 
   Process {
     id: logsProcess
+    property string unit: ""
     running: false
     command: []
     stdout: StdioCollector { id: logsStdout; waitForEnd: true }
     onExited: function(exitCode) {
+      if (unit !== root.detailsUnit) {
+        if (root.detailsOpen) Qt.callLater(root.refreshLogs)
+        return
+      }
       var text = String(logsStdout.text || "").replace(/\s+$/, "")
       if (text === "-- No entries --") text = ""
       if (text !== root.logsText) root.logsText = text
@@ -1113,10 +1145,10 @@ Panel {
             ToggleSwitch {
               id: enableSwitch
               Layout.alignment: Qt.AlignVCenter
-              enabled: Model.canToggleEnable(root.enableState)
+              enabled: root.enableReady
               opacity: enabled ? 1.0 : 0.4
               checked: Model.isEnabledState(root.enableState)
-              busy: enableProcess.running
+              busy: enableProcess.running && enableProcess.unit === root.detailsUnit
               cursorRing: false
               foreground: root.foreground
               onToggled: root.setEnabled(!checked)
